@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>爱心</title>
+    <style>
+        body { 
+            margin: 0; 
+            overflow: hidden; 
+            background-color: #020202; /* 更纯粹的深黑 */
+        }
+        canvas { 
+            display: block; 
+        }
+    </style>
+</head>
+<body>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script>
+        // 1. 基础场景设置
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.set(0, 0, 45); 
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2)); // 优化高分屏抗锯齿
+        document.body.appendChild(renderer.domElement);
+
+        const clock = new THREE.Clock();
+
+        // 2. 更加细腻的粒子渐变发光纹理
+        function createSoftGlowTexture() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 64;
+            canvas.height = 64;
+            const ctx = canvas.getContext('2d');
+            const gradient = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+            gradient.addColorStop(0, 'rgba(255, 255, 255, 1)');
+            gradient.addColorStop(0.15, 'rgba(255, 70, 110, 0.9)');
+            gradient.addColorStop(0.4, 'rgba(180, 0, 100, 0.35)');
+            gradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
+            ctx.fillStyle = gradient;
+            ctx.fillRect(0, 0, 64, 64);
+            return new THREE.CanvasTexture(canvas);
+        }
+
+        // 3. 核心：构建真正的 3D 实体填充爱心
+        const particleCount = 15000; // 显著提升粒子数量，确保填充后的致密感与蕾丝细节
+        const geometry = new THREE.BufferGeometry();
+        
+        const positions = new Float32Array(particleCount * 3);
+        const basePositions = new Float32Array(particleCount * 3); 
+        const colors = new Float32Array(particleCount * 3);
+
+        for (let i = 0; i < particleCount; i++) {
+            const idx = i * 3;
+
+            // Step 1: 生成标准的 2D 爱心外廓参数
+            const t = Math.random() * Math.PI * 2;
+            const x2d = 16 * Math.pow(Math.sin(t), 3);
+            const y2d = 13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t);
+            
+            // Step 2: 引入实体填充因子 (r 从 0 到 1 随机分布)
+            // 使用幂函数 Math.pow 让粒子在外围稍密、内部稍稀，既有实体感又能看清内部蕾丝流光
+            const r = Math.pow(Math.random(), 0.6); 
+
+            const scale = 1.3; // 整体尺寸缩放
+            const x = x2d * r * scale;
+            const y = y2d * r * scale;
+
+            // Step 3: 真正的 3D 厚度计算 (Tapering)
+            // 厚度应该在中轴线(r接近0)最厚，边缘(r接近1)收尖归零。形成完美的立体饱满心形
+            const thicknessFactor = Math.sqrt(1 - r * r); 
+            
+            // 考虑生物形态学：心尖(下方)薄，心腔(上方)厚
+            const yNormalized = (y2d + 17) / 29; // 将Y坐标映射到 0~1 (0为最下端心尖，1为最上端)
+            const zTaper = 0.1 + 0.9 * Math.sin(yNormalized * Math.PI * 0.85); // 顶部双瓣处做特殊厚度优化
+            
+            const maxZ = 11 * thicknessFactor * zTaper * scale;
+            const z = (Math.random() - 0.5) * 2 * maxZ; // 在计算出的安全厚度内随机填充
+
+            // 写入数组
+            positions[idx] = x;
+            positions[idx + 1] = y;
+            positions[idx + 2] = z;
+
+            basePositions[idx] = x;
+            basePositions[idx + 1] = y;
+            basePositions[idx + 2] = z;
+
+            // 初始颜色
+            colors[idx] = 1.0;
+            colors[idx + 1] = 0.1;
+            colors[idx + 2] = 0.4;
+        }
+
+        geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+        const material = new THREE.PointsMaterial({
+            size: 0.55,
+            map: createSoftGlowTexture(),
+            vertexColors: true,
+            transparent: true,
+            opacity: 0.92,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false
+        });
+
+        const heartPoints = new THREE.Points(geometry, material);
+        scene.add(heartPoints);
+        heartPoints.position.y = -2; // 居中微调
+
+        // 4. 动画循环：改进的有机心跳与复合蕾丝网格
+        function animate() {
+            requestAnimationFrame(animate);
+
+            const time = clock.getElapsedTime();
+            const posAttribute = geometry.getAttribute('position');
+            const posArray = posAttribute.array;
+            const colAttribute = geometry.getAttribute('color');
+            const colArray = colAttribute.array;
+
+            // --- 改进版：非对称双重有机心跳波形 ---
+            const heartRate = 4.2;
+            let mainBeat = Math.sin(time * heartRate) * 0.5 + 0.5;
+            mainBeat = Math.pow(mainBeat, 4.0); // 极具爆发力的猛烈收缩
+
+            let subBeat = Math.sin(time * heartRate * 2 - Math.PI / 2) * 0.5 + 0.5;
+            subBeat = Math.pow(subBeat, 5.0) * 0.22; // 随后的微弱回弹瓣膜跳动
+
+            const totalPulse = mainBeat + subBeat;
+
+            // --- 遍历粒子动态计算变形与纹理 ---
+            for (let i = 0; i < particleCount; i++) {
+                const idx = i * 3;
+                
+                const bx = basePositions[idx];
+                const by = basePositions[idx + 1];
+                const bz = basePositions[idx + 2];
+
+                // 计算粒子到中心的 3D 真实距离
+                const dist3D = Math.sqrt(bx*bx + by*by + bz*bz);
+
+                // --- 改进版：复合蕾丝干涉波纹 (X/Y/Z多向交织) ---
+                // 1. 从内向外的扩散波
+                const radialWave = Math.sin(dist3D * 0.45 - time * 14.0);
+                // 2. 从下往上的纵向波
+                const verticalWave = Math.cos(by * 0.25 + time * 7.0);
+                // 两波叠加干涉，产生极其细腻的、像蕾丝编织物一样的纹理网格
+                const laceRipple = (radialWave * 0.6 + verticalWave * 0.4) * 0.045;
+
+                // --- 模拟真实心脏的“泵血扭曲”机制 ---
+                // 心尖（下方）和心房（上方）收缩有微小的时间差，用 Y 坐标来做相位调制
+                const heightPercentage = (by + 20) / 40; // 归一化高度
+                const organicPump = totalPulse * (0.13 + heightPercentage * 0.07);
+
+                // 最终形变系数
+                const finalScale = 1.0 + organicPump + laceRipple;
+
+                // 更新位置（基础骨架 * 律动缩放 + 极微量布朗抖动抖泰）
+                const jitter = 0.02;
+                posArray[idx] = bx * finalScale + (Math.random() - 0.5) * jitter;
+                posArray[idx + 1] = by * finalScale + (Math.random() - 0.5) * jitter;
+                posArray[idx + 2] = bz * finalScale + (Math.random() - 0.5) * jitter;
+
+                // --- 绚丽颜色动态映射（光随波走） ---
+                // 让颜色深度绑定蕾丝波纹的波峰和波谷，波纹扩散时会带出绚丽的流光
+                const colorPhase = dist3D * 0.05 - time * 2.5;
+                
+                colArray[idx] = 0.95 + Math.sin(colorPhase) * 0.05;                       // R：主色调保持粉红高亮
+                colArray[idx + 1] = 0.25 + Math.cos(colorPhase + radialWave) * 0.2;     // G：波纹处催生出略带青紫的科幻霓虹感
+                colArray[idx + 2] = 0.55 + Math.sin(colorPhase * 1.3 + verticalWave) * 0.4; // B：深处交织幽蓝色
+            }
+
+            posAttribute.needsUpdate = true;
+            colAttribute.needsUpdate = true;
+
+            // 整个爱心在空间中进行优雅的慢速3D立体巡航旋转
+            heartPoints.rotation.x = Math.sin(time * 0.15) * 0.12;
+
+            renderer.render(scene, camera);
+        }
+
+        // 5. 响应式布局
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        animate();
+    </script>
+</body>
+</html>

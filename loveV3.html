@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>结果版本</title>
+    <style>
+        body, html {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background-color: #050103; /* 极暗背景 */
+        }
+        #canvas-container {
+            width: 100%;
+            height: 100%;
+            display: block;
+        }
+    </style>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+</head>
+<body>
+
+    <div id="canvas-container"></div>
+
+    <script>
+        // --- 1. 基础场景设置 ---
+        const container = document.getElementById('canvas-container');
+        const scene = new THREE.Scene();
+        scene.fog = new THREE.FogExp2(0x050103, 0.0008); // 迷雾效果
+
+        const camera = new THREE.PerspectiveCamera(90, window.innerWidth / window.innerHeight, 1, 2000);
+        camera.position.z = 800;
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        container.appendChild(renderer.domElement);
+
+        // --- 2. 灯光设置 (为了让3D爱心有光泽和立体感) ---
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.6); // 基础环境光
+        scene.add(ambientLight);
+
+        const pointLight1 = new THREE.PointLight(0xff0040, 2, 2000); // 红色点光源
+        pointLight1.position.set(200, 200, 500);
+        scene.add(pointLight1);
+
+        const pointLight2 = new THREE.PointLight(0xff77a9, 1.5, 2000); // 粉色点光源
+        pointLight2.position.set(-200, -200, 800);
+        scene.add(pointLight2);
+
+        // --- 3. 数据与容器 ---
+        const loveQuotes = [
+            "今天吃什么了呀？", "我好想你呀！", "能不能陪陪我？", "一起出去玩呀！",
+            "你今天有点怪，怪可爱的", "晓看天色暮看云，行也思君，坐也思君",
+            "今天也是超级爱你的一天！", "听歌会想到你，看电影也会想到你",
+            "我想变成一阵风，偷偷亲你一下", "你是我藏在心底的甜","宝宝，我好饿啊！",
+            "想吃你做的饭了！","好想吃你做的菜啊！","好想吃你做的饭啊！"
+        ];
+        const popups = []; // 存放文字弹窗
+        const hearts = []; // 存放3D爱心
+
+        // --- 4. 生成文字弹窗 ---
+        function createTextTexture(text) {
+            const canvas = document.createElement('canvas');
+            canvas.width = 1536; canvas.height = 256;
+            const ctx = canvas.getContext('2d');
+
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+            ctx.shadowColor = 'rgba(255, 105, 180, 0.6)';
+            ctx.shadowBlur = 30; ctx.shadowOffsetY = 10;
+            ctx.beginPath();
+            ctx.roundRect(100, 40, 1336, 176, 50);
+            ctx.fill();
+
+            ctx.shadowBlur = 0;
+            ctx.font = 'bold 70px "Microsoft YaHei", sans-serif';
+            ctx.fillStyle = '#d90429';
+            ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            ctx.fillText('❤️ ' + text, 768, 128);
+
+            const texture = new THREE.CanvasTexture(canvas);
+            texture.minFilter = THREE.LinearMipmapLinearFilter;
+            return texture;
+        }
+
+        function spawnPopup() {
+            const text = loveQuotes[Math.floor(Math.random() * loveQuotes.length)];
+            const texture = createTextTexture(text);
+            const material = new THREE.SpriteMaterial({ map: texture, transparent: true, opacity: 0 });
+            const sprite = new THREE.Sprite(material);
+
+            const scaleBase = Math.random() * 80 + 120;
+            sprite.scale.set(scaleBase * 6, scaleBase, 1);
+            
+            // 分布在广阔的 3D 空间中
+            sprite.position.set(
+                (Math.random() - 0.5) * 3000,
+                (Math.random() - 0.5) * 2000,
+                -1500
+            );
+            
+            sprite.userData = {
+                speedZ: Math.random() * 4 + 3,  // 放慢飞行速度
+                driftX: (Math.random() - 0.5) * 2,
+                driftY: (Math.random() - 0.5) * 2
+            };
+            scene.add(sprite);
+            popups.push(sprite);
+        }
+
+        // --- 5. 生成真正的 3D 爱心模型 ---
+        // 5.1 绘制心形路径
+        const heartShape = new THREE.Shape();
+        heartShape.moveTo(0, 5);
+        heartShape.bezierCurveTo(0, 5, -2, 0, -10, 0);
+        heartShape.bezierCurveTo(-22, 0, -22, 14, -22, 14);
+        heartShape.bezierCurveTo(-22, 22, -14, 31, 0, 38);
+        heartShape.bezierCurveTo(14, 31, 22, 22, 22, 14);
+        heartShape.bezierCurveTo(22, 14, 22, 0, 10, 0);
+        heartShape.bezierCurveTo(2, 0, 0, 5, 0, 5);
+
+        // 5.2 将路径拉伸成 3D 几何体
+        const extrudeSettings = { depth: 4, bevelEnabled: true, bevelSegments: 3, steps: 2, bevelSize: 2, bevelThickness: 2 };
+        const heartGeometry = new THREE.ExtrudeGeometry(heartShape, extrudeSettings);
+        
+        // 居中并翻转（Three.js的坐标系Y轴向上，画出来的形状默认倒立）
+        heartGeometry.computeBoundingBox();
+        const centerOffset = -0.5 * (heartGeometry.boundingBox.max.x - heartGeometry.boundingBox.min.x);
+        const centerYOffset = -0.5 * (heartGeometry.boundingBox.max.y - heartGeometry.boundingBox.min.y);
+        heartGeometry.translate(centerOffset, centerYOffset, 0);
+        heartGeometry.rotateX(Math.PI);
+
+        // 5.3 设置像糖果一样光滑反光的材质
+        const heartMaterial = new THREE.MeshPhysicalMaterial({
+            color: 0xff0040,      // 亮红色
+            metalness: 0.2,       // 轻微金属感
+            roughness: 0.1,       // 极低粗糙度，反光强
+            clearcoat: 1.0,       // 表面涂层亮度
+            transparent: true,
+            opacity: 0
+        });
+
+        function spawnHeart() {
+            const mesh = new THREE.Mesh(heartGeometry, heartMaterial.clone());
+            
+            // 随机大小
+            const scale = Math.random() * 2 + 1;
+            mesh.scale.set(scale, scale, scale);
+            
+            mesh.position.set(
+                (Math.random() - 0.5) * 4000, // 爱心散布的范围更广
+                (Math.random() - 0.5) * 3000,
+                -2000 - Math.random() * 1000  // 初始位置稍微远一点
+            );
+            
+            mesh.userData = {
+                speedZ: Math.random() * 10 + 8, // 爱心飞得稍微快一点
+                rotX: (Math.random() - 0.5) * 0.05, // X轴翻滚速度
+                rotY: (Math.random() - 0.5) * 0.05, // Y轴自转速度
+                rotZ: (Math.random() - 0.5) * 0.02  // Z轴摇摆速度
+            };
+            
+            scene.add(mesh);
+            hearts.push(mesh);
+        }
+
+        // --- 6. 初始批量生成 ---
+        for(let i = 0; i < 30; i++) {
+            spawnPopup();
+            popups[i].position.z = (Math.random() * 2500) - 1500; 
+        }
+        for(let j = 0; j < 150; j++) {
+            spawnHeart();
+            hearts[j].position.z = (Math.random() * 3000) - 2000;
+        }
+
+        // --- 7. 核心渲染循环 ---
+        function animate() {
+            requestAnimationFrame(animate);
+
+            // 更新文字弹窗
+            popups.forEach(sprite => {
+                sprite.position.z += sprite.userData.speedZ;
+                sprite.position.x += sprite.userData.driftX;
+                sprite.position.y += sprite.userData.driftY;
+
+                // 淡入淡出逻辑
+                if (sprite.position.z < -500) {
+                    sprite.material.opacity = (sprite.position.z + 1500) / 1000; 
+                } else if (sprite.position.z > 600) {
+                    sprite.material.opacity = 1 - ((sprite.position.z - 600) / 300);
+                } else {
+                    sprite.material.opacity = 1;
+                }
+
+                // 飞出屏幕后重置
+                if (sprite.position.z > 1000) {
+                    sprite.position.set(
+                        (Math.random() - 0.5) * 3000, (Math.random() - 0.5) * 2000, -1500 - Math.random() * 500
+                    );
+                    sprite.material.opacity = 0;
+                    
+                    const newText = loveQuotes[Math.floor(Math.random() * loveQuotes.length)];
+                    sprite.material.map.dispose();
+                    sprite.material.map = createTextTexture(newText);
+                }
+            });
+
+            // 更新3D爱心
+            hearts.forEach(heart => {
+                heart.position.z += heart.userData.speedZ;
+                
+                // 专属的自转动画，展现3D体积感
+                heart.rotation.x += heart.userData.rotX;
+                heart.rotation.y += heart.userData.rotY;
+                heart.rotation.z += heart.userData.rotZ;
+
+                // 爱心的淡入淡出逻辑
+                if (heart.position.z < -1000) {
+                    heart.material.opacity = (heart.position.z + 2000) / 1000;
+                } else if (heart.position.z > 600) {
+                    heart.material.opacity = 1 - ((heart.position.z - 600) / 300);
+                } else {
+                    heart.material.opacity = 1;
+                }
+
+                // 飞出屏幕后重置
+                if (heart.position.z > 1000) {
+                    heart.position.set(
+                        (Math.random() - 0.5) * 4000, (Math.random() - 0.5) * 3000, -2000 - Math.random() * 1000
+                    );
+                    heart.material.opacity = 0;
+                }
+            });
+
+            // 镜头呼吸感
+            camera.position.z = 800 + Math.sin(Date.now() * 0.001) * 30;
+
+            renderer.render(scene, camera);
+        }
+
+        // --- 8. 响应窗口调整 ---
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        animate();
+    </script>
+</body>
+</html>

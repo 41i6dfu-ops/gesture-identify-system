@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D 实体填充流光蕾丝心 - 1秒极速沙尘暴版</title>
+    <style>
+        body { 
+            margin: 0; 
+            overflow: hidden; 
+            background-color: #020202; 
+        }
+        canvas { 
+            display: block; 
+        }
+    </style>
+</head>
+<body>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script>
+        // 1. 基础场景设置
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.set(0, 0, 45); 
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        document.body.appendChild(renderer.domElement);
+
+        const clock = new THREE.Clock();
+
+        // 2. 更加细腻的粒子渐变发光纹理
+        function createSoftGlowTexture() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 64;
+            canvas.height = 64;
+            const ctx = canvas.getContext('2d');
+            const gradient = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+            gradient.addColorStop(0, 'rgba(255, 255, 255, 1)');
+            gradient.addColorStop(0.15, 'rgba(255, 70, 110, 0.9)');
+            gradient.addColorStop(0.4, 'rgba(180, 0, 100, 0.35)');
+            gradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
+            ctx.fillStyle = gradient;
+            ctx.fillRect(0, 0, 64, 64);
+            return new THREE.CanvasTexture(canvas);
+        }
+
+        // 3. 核心：构建真正的 3D 实体填充爱心
+        const particleCount = 15000; 
+        const geometry = new THREE.BufferGeometry();
+        
+        const positions = new Float32Array(particleCount * 3);
+        const basePositions = new Float32Array(particleCount * 3); 
+        const colors = new Float32Array(particleCount * 3);
+        const velocities = new Float32Array(particleCount * 3);
+
+        for (let i = 0; i < particleCount; i++) {
+            const idx = i * 3;
+
+            const t = Math.random() * Math.PI * 2;
+            const x2d = 16 * Math.pow(Math.sin(t), 3);
+            const y2d = 13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t);
+            
+            const r = Math.pow(Math.random(), 0.6); 
+            const scale = 1.3; 
+            const x = x2d * r * scale;
+            const y = y2d * r * scale;
+
+            const thicknessFactor = Math.sqrt(1 - r * r); 
+            const yNormalized = (y2d + 17) / 29; 
+            const zTaper = 0.1 + 0.9 * Math.sin(yNormalized * Math.PI * 0.85); 
+            const maxZ = 11 * thicknessFactor * zTaper * scale;
+            const z = (Math.random() - 0.5) * 2 * maxZ; 
+
+            positions[idx] = x;
+            positions[idx + 1] = y;
+            positions[idx + 2] = z;
+
+            basePositions[idx] = x;
+            basePositions[idx + 1] = y;
+            basePositions[idx + 2] = z;
+
+            colors[idx] = 1.0;
+            colors[idx + 1] = 0.1;
+            colors[idx + 2] = 0.4;
+        }
+
+        geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+        const material = new THREE.PointsMaterial({
+            size: 0.55,
+            map: createSoftGlowTexture(),
+            vertexColors: true,
+            transparent: true,
+            opacity: 0.92,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false
+        });
+
+        const heartPoints = new THREE.Points(geometry, material);
+        scene.add(heartPoints);
+        heartPoints.position.y = -2;
+
+        // --- 动画状态机控制变量 ---
+        let animationState = 1;
+        const sequenceStartTime = 0.0;
+        const scaleDuration = 3.0;
+        const explosionDuration = 1.0; // 【新增】爆炸效果严格限制为 1 秒
+        let lastTime = 0;
+
+        // 4. 动画循环
+        function animate() {
+            requestAnimationFrame(animate);
+
+            const time = clock.getElapsedTime();
+            const delta = time - lastTime;
+            lastTime = time;
+
+            // --- 状态流转控制 ---
+            if (animationState === 1 && time >= sequenceStartTime + scaleDuration) {
+                animationState = 2; 
+                
+                // 爆炸瞬间初始化狂暴速度
+                const posArray = geometry.getAttribute('position').array;
+                for (let i = 0; i < particleCount; i++) {
+                    const idx = i * 3;
+                    const cx = posArray[idx];
+                    const cy = posArray[idx+1];
+                    const cz = posArray[idx+2];
+                    
+                    const len = Math.sqrt(cx*cx + cy*cy + cz*cz) + 0.1;
+                    
+                    const explodeForce = 25 + Math.random() * 45;
+                    // 【调整】因为只有1秒时间，加大Z轴初始推力，确保沙尘能瞬间糊脸
+                    const rushZForce = 80 + Math.random() * 150; 
+
+                    velocities[idx] = (cx / len) * explodeForce + (Math.random() - 0.5) * 50;
+                    velocities[idx + 1] = (cy / len) * explodeForce + (Math.random() - 0.5) * 50;
+                    velocities[idx + 2] = (cz / len) * explodeForce + rushZForce; 
+                }
+            }
+
+            // ==========================================
+            // 【核心修改区：1秒时间限制与透明度渐隐控制】
+            // ==========================================
+            if (animationState === 2) {
+                const timeSinceExplosion = time - (sequenceStartTime + scaleDuration);
+                
+                // 1. 如果爆炸超过 1 秒，彻底隐藏粒子并跳过所有复杂计算以节省性能
+                if (timeSinceExplosion > explosionDuration) {
+                    material.opacity = 0;
+                    renderer.render(scene, camera);
+                    return; // 结束本帧运算
+                }
+
+                // 2. 在 1 秒内，让粒子透明度呈指数级衰减 (前0.5秒清晰，后0.5秒迅速消失)
+                const fadeRatio = 1.0 - (timeSinceExplosion / explosionDuration);
+                material.opacity = 0.92 * Math.pow(fadeRatio, 1.5); 
+            }
+
+            // 获取属性数组（放在后面以保证性能提前退出机制生效）
+            const posAttribute = geometry.getAttribute('position');
+            const posArray = posAttribute.array;
+            const colAttribute = geometry.getAttribute('color');
+            const colArray = colAttribute.array;
+
+            // --- 阶段动态参数 ---
+            let currentHeartRate = 4.2;
+            let currentScaleMult = 1.0;
+
+            if (animationState === 1) {
+                const progress = Math.min((time - sequenceStartTime) / scaleDuration, 1.0);
+                currentScaleMult = 1.0 + Math.pow(progress, 3) * 3.5; 
+                currentHeartRate = 4.2 + progress * 15.0; 
+            }
+
+            let mainBeat = Math.sin(time * currentHeartRate) * 0.5 + 0.5;
+            mainBeat = Math.pow(mainBeat, 4.0); 
+            let subBeat = Math.sin(time * currentHeartRate * 2 - Math.PI / 2) * 0.5 + 0.5;
+            subBeat = Math.pow(subBeat, 5.0) * 0.22; 
+            const totalPulse = mainBeat + subBeat;
+
+            // --- 遍历并更新粒子 ---
+            for (let i = 0; i < particleCount; i++) {
+                const idx = i * 3;
+
+                if (animationState < 2) {
+                    // 【阶段 0 & 1】
+                    const bx = basePositions[idx];
+                    const by = basePositions[idx + 1];
+                    const bz = basePositions[idx + 2];
+
+                    const dist3D = Math.sqrt(bx*bx + by*by + bz*bz);
+                    const radialWave = Math.sin(dist3D * 0.45 - time * 14.0);
+                    const verticalWave = Math.cos(by * 0.25 + time * 7.0);
+                    const laceRipple = (radialWave * 0.6 + verticalWave * 0.4) * 0.045;
+
+                    const heightPercentage = (by + 20) / 40; 
+                    const organicPump = totalPulse * (0.13 + heightPercentage * 0.07);
+
+                    const finalScale = (1.0 + organicPump + laceRipple) * currentScaleMult;
+
+                    const jitter = animationState === 1 ? 0.2 : 0.02; 
+                    posArray[idx] = bx * finalScale + (Math.random() - 0.5) * jitter;
+                    posArray[idx + 1] = by * finalScale + (Math.random() - 0.5) * jitter;
+                    posArray[idx + 2] = bz * finalScale + (Math.random() - 0.5) * jitter;
+
+                    const colorPhase = dist3D * 0.05 - time * 2.5;
+                    colArray[idx] = 0.95 + Math.sin(colorPhase) * 0.05;                       
+                    colArray[idx + 1] = 0.25 + Math.cos(colorPhase + radialWave) * 0.2;     
+                    colArray[idx + 2] = 0.55 + Math.sin(colorPhase * 1.3 + verticalWave) * 0.4; 
+
+                } else {
+                    // 【阶段 2】爆炸的 1 秒内位移计算
+                    velocities[idx] += (Math.random() - 0.5) * 3.0; 
+                    velocities[idx + 1] += (Math.random() - 0.5) * 3.0; 
+
+                    posArray[idx] += velocities[idx] * delta;
+                    posArray[idx + 1] += velocities[idx + 1] * delta;
+                    posArray[idx + 2] += velocities[idx + 2] * delta;
+
+                    // 爆炸火花颜色
+                    if (Math.random() > 0.85) {
+                        colArray[idx] = 1.0;
+                        colArray[idx + 1] = 0.6 + Math.random() * 0.4; 
+                        colArray[idx + 2] = 0.6 + Math.random() * 0.4;
+                    } else {
+                        colArray[idx] = 0.8;
+                        colArray[idx + 1] = 0.1;
+                        colArray[idx + 2] = 0.2;
+                    }
+                }
+            }
+
+            posAttribute.needsUpdate = true;
+            colAttribute.needsUpdate = true;
+
+            // 屏幕震动与旋转控制
+            if (animationState < 2) {
+                heartPoints.rotation.x = Math.sin(time * 0.15) * 0.12;
+            } else {
+                // 【调整】屏幕震颤感也严格控制在 1 秒内消散
+                const timeSinceExplosion = time - (sequenceStartTime + scaleDuration);
+                const shakeDecay = Math.max(0, 1.0 - (timeSinceExplosion / explosionDuration));
+                heartPoints.position.x = (Math.random() - 0.5) * 2.0 * shakeDecay;
+                heartPoints.position.y = -2 + (Math.random() - 0.5) * 2.0 * shakeDecay;
+            }
+
+            renderer.render(scene, camera);
+        }
+
+        // 5. 响应式布局
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        animate();
+    </script>
+</body>
+</html>

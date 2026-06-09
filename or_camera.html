@@ -1,0 +1,1285 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>摄像头与手势识别 (Three.js 终极版)</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/lines/LineSegmentsGeometry.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/lines/LineGeometry.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/lines/LineMaterial.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/lines/LineSegments2.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/lines/Line2.js"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #000; font-family: sans-serif; }
+    #video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; transition: transform 0.3s ease; }
+    #video.mirrored { transform: scaleX(-1); }
+
+    #output_canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      pointer-events: none;
+      z-index: 5;
+      transition: transform 0.3s ease;
+    }
+    #output_canvas.mirrored { transform: scaleX(-1); }
+
+    #overlay { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; background: #111; color: #ccc; z-index: 10; transition: opacity 0.4s ease; }
+    #overlay.hidden { opacity: 0; pointer-events: none; }
+    #overlay .spinner { width: 48px; height: 48px; border: 3px solid rgba(255,255,255,0.15); border-top-color: #fff; border-radius: 50%; animation: spin 0.8s linear infinite; margin-bottom: 20px; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    #overlay .icon { font-size: 56px; margin-bottom: 16px; line-height: 1; }
+    #overlay .message { font-size: 17px; text-align: center; padding: 0 24px; line-height: 1.6; }
+    #controls { position: fixed; bottom: 0; left: 0; right: 0; display: flex; justify-content: center; gap: 12px; padding: 20px 16px; z-index: 20; transition: opacity 0.5s ease; }
+    #controls.fading { opacity: 0; }
+    #controls button { display: flex; align-items: center; gap: 6px; padding: 10px 20px; border: none; border-radius: 24px; background: rgba(0, 0, 0, 0.5); color: #fff; cursor: pointer; transition: background 0.2s; }
+    #controls button:hover { background: rgba(255, 255, 255, 0.2); }
+    #heartTimer { position: fixed; top: 24px; left: 50%; z-index: 30; text-align: center; display: none; pointer-events: none; }
+    #heartTimer .label { color: #fff; font-size: 14px; margin-bottom: 6px; }
+    #heartTimer .bar-track { width: 200px; height: 4px; background: rgba(255,255,255,0.2); border-radius: 2px; overflow: hidden; }
+    #heartTimer .bar-fill { width: 0%; height: 100%; background: #ff4670; border-radius: 2px; }
+    #heartTimer .countdown { color: #aaa; font-size: 12px; margin-top: 4px; }
+  </style>
+</head>
+<body>
+
+  <video id="video" class="mirrored" autoplay playsinline muted></video>
+  <canvas id="output_canvas" class="mirrored"></canvas>
+
+  <div id="overlay">
+    <div class="spinner" id="spinner"></div>
+    <div class="icon" id="statusIcon" style="display:none"></div>
+    <div class="message" id="message">正在启动摄像头…</div>
+  </div>
+
+  <div id="heartTimer">
+    <div class="label">爱情风暴加载中...</div>
+    <div class="bar-track"><div class="bar-fill" id="timerBar"></div></div>
+    <div class="countdown" id="timerCountdown">3.0s</div>
+  </div>
+
+  <div id="controls">
+    <button id="btnMirror" title="切换镜像"><span>🪞</span> 镜像</button>
+    <button id="btnCamera" title="切换摄像头" disabled><span>📷</span> 切换</button>
+    <button id="btnToggle" title="启动/停止摄像头"><span>⏹</span> 停止</button>
+  </div>
+
+  <script>
+    (function () {
+      const video = document.getElementById('video');
+      const canvas = document.getElementById('output_canvas');
+      const overlay = document.getElementById('overlay');
+      const spinner = document.getElementById('spinner');
+      const statusIcon = document.getElementById('statusIcon');
+      const messageEl = document.getElementById('message');
+      const btnMirror = document.getElementById('btnMirror');
+      const btnCamera = document.getElementById('btnCamera');
+      const btnToggle = document.getElementById('btnToggle');
+      const heartTimerEl = document.getElementById('heartTimer');
+      const timerBar = document.getElementById('timerBar');
+      const timerCountdown = document.getElementById('timerCountdown');
+
+      let currentStream = null;
+      let videoDevices = [];
+      let activeDeviceId = null;
+      let isMirrored = true;
+
+      // ═══════════════════════════════════════════
+      // WebSocket 管理 (带断线重连)
+      // ═══════════════════════════════════════════
+      let ws = null;
+      let isSending = false;
+
+      function connectWebSocket() {
+        ws = new WebSocket('ws://localhost:8765');
+
+        ws.onopen = () => {
+          console.log("✅ 成功连接到 Python 后端");
+          isSending = false;
+        };
+
+        ws.onmessage = function(event) {
+          const data = JSON.parse(event.data);
+          const handsData = data.hands || [];
+          const gesture = data.gesture || 'none';
+          console.log('[手势]', gesture);
+          update3DLandmarks(handsData);
+
+          // ── 手势/手部检测 → 状态机输入 ──
+          const nowOK = (gesture === 'ok');
+          okGestureRising = (nowOK && !wasOK);
+          wasOK = nowOK;
+          currentGesture = gesture;
+          handPresent = (handsData.length > 0);
+
+          // 爱心参考点：拇指(4)与四指尖(8,12,16,20)中心的中点
+          // 这是半心手势中拇指和四指之间的空隙位置
+          if (handsData.length > 0 && handsData[0].length > 0) {
+            const hand = handsData[0];
+            const ft = [hand[8], hand[12], hand[16], hand[20]]; // 四指尖
+            const fx = (ft[0].x + ft[1].x + ft[2].x + ft[3].x) / 4;
+            const fy = (ft[0].y + ft[1].y + ft[2].y + ft[3].y) / 4;
+            const tx = hand[4].x, ty = hand[4].y; // 拇指尖
+            const handSpan = Math.hypot(fx - tx, fy - ty); // 手在画面中的大小
+            handWrist = {
+              x: (fx + tx) / 2,   // 拇指和四指间的X中点
+              y: (fy + ty) / 2,   // 拇指和四指间的Y中点
+              hand: data.gesture_hand || 'Right',
+              span: handSpan      // 手跨度 (用于动态缩放爱心)
+            };
+          } else {
+            handWrist = null;
+          }
+
+          isSending = false;
+        };
+
+        ws.onerror = (e) => console.log("⚠️ WebSocket 错误");
+
+        ws.onclose = () => {
+          console.log("❌ WebSocket 已断开");
+          isSending = false;
+          update3DLandmarks([]);
+          handPresent = false;
+          handWrist = null;
+          wasOK = false;
+          okGestureRising = false;
+          currentGesture = 'none';
+          // 爆炸期间不重置状态，让动画继续
+          if (!heartExploding) {
+            setState(STATE.IDLE);
+            setTimeout(connectWebSocket, 3000);
+          }
+        };
+      }
+
+      connectWebSocket();
+
+      // ═══════════════════════════════════════════
+      // 状态机
+      // ═══════════════════════════════════════════
+      const STATE = Object.freeze({
+        IDLE: 'IDLE', APPEAR: 'APPEAR', FAST: 'FAST', HEART: 'HEART'
+      });
+      let currentState = STATE.IDLE;
+      let defaultTargetOpacity = 0;
+      let heartTargetOpacity = 0;
+      let videoTargetOpacity = 1;  // 摄像头透明度
+
+      // 手势输入 (WebSocket 更新)
+      let wasOK = false;
+      let okGestureRising = false;
+      let currentGesture = 'none';
+      let handPresent = false;
+      let handWrist = null;
+
+      // 粒子速度
+      const PARTICLE_BASE_SPEED = 0.15;
+      const PARTICLE_FAST_SPEED = 0.45;
+      let currentSpeed = PARTICLE_BASE_SPEED;
+
+      // morph
+      let morphStartPositions = null;
+      let morphProgress = 0;
+      const MORPH_SPEED = 0.022; // 汇聚 (~0.75s)
+      const SCATTER_SPEED = 0.06; // 快速散开 (~0.28s)
+
+      // 散开 (离开HEART时)
+      let isScattering = false;
+      let scatterProgress = 0;
+      let scatterStartPositions = null;
+      let scatterTargetPositions = null;
+      let scatterColorTargets = null;
+
+      // 爱心静止计时
+      let heartTime = 0;
+
+      // 爆炸阶段
+      let heartExploding = false;
+      let explosionStartTime = 0;
+      let velocities = null;
+
+      // 爱心归中 (心跳开始时的位置)
+      let heartOriginalCX = 0, heartOriginalCY = 0;
+
+      // 最终场景 (loveV3)
+      let finalScene = null, finalCamera = null;
+      let finalActive = false;
+      let finalHearts = [], finalPopups = [];
+
+      function setState(newState) {
+        if (currentState === newState) return;
+
+        // 离开HEART → 启动快速散开 (回到 liziV2 空间分布)
+        if (currentState === STATE.HEART && newState !== STATE.HEART) {
+          if (!scatterStartPositions) scatterStartPositions = new Float32Array(particleCount * 3);
+          if (!scatterTargetPositions) scatterTargetPositions = new Float32Array(particleCount * 3);
+          if (!scatterColorTargets) scatterColorTargets = new Float32Array(particleCount * 3);
+          scatterStartPositions.set(particleGeometry.getAttribute('position').array);
+          for (let j = 0; j < particleCount * 3; j += 3) {
+            scatterTargetPositions[j]     = (Math.random() - 0.5) * PARTICLE_SPREAD_XY;
+            scatterTargetPositions[j + 1] = (Math.random() - 0.5) * PARTICLE_SPREAD_XY;
+            scatterTargetPositions[j + 2] = (Math.random() - 0.5) * PARTICLE_SPREAD_Z + PARTICLE_Z_OFFSET;
+            scatterColorTargets[j]     = Math.random() * 0.8 + 0.2;
+            scatterColorTargets[j + 1] = Math.random() * 0.8 + 0.2;
+            scatterColorTargets[j + 2] = Math.random() * 0.8 + 0.2;
+          }
+          scatterProgress = 0;
+          isScattering = true;
+        }
+
+        console.log('[状态]', currentState, '→', newState);
+        currentState = newState;
+
+        switch (newState) {
+          case STATE.IDLE:
+            defaultTargetOpacity = 0;
+            heartTargetOpacity = 0;
+            videoTargetOpacity = 1;
+            heartTimerEl.style.display = 'none';
+            break;
+          case STATE.APPEAR:
+          case STATE.FAST:
+            defaultTargetOpacity = 0.9;
+            heartTargetOpacity = 0;
+            videoTargetOpacity = 0.70;
+            heartTimerEl.style.display = 'none';
+            break;
+          case STATE.HEART:
+            defaultTargetOpacity = 0.8;
+            heartTargetOpacity = 0;
+            videoTargetOpacity = 1;
+            particleSystem.rotation.set(0, 0, 0);
+            heartPoints.rotation.set(0, 0, 0);
+            heartPoints.position.set(0, 0, 0);
+            if (!morphStartPositions) morphStartPositions = new Float32Array(particleCount * 3);
+            morphStartPositions.set(particleGeometry.getAttribute('position').array);
+            updateHeartTargets();
+            morphProgress = 0;
+            heartTime = 0;
+            heartExploding = false;
+            explosionStartTime = 0;
+            heartOriginalCX = heartOriginalCY = 0;
+            heartTimerEl.style.display = 'none';
+            heartTimerEl.style.top = '24px';
+            heartTimerEl.style.transform = 'translateX(-50%) scale(1)';
+            heartTimerEl.style.opacity = '1';
+            lineMaterial.opacity = 0.8;
+            handMeshes.forEach(h => h.spheres.forEach(s => { s.material.opacity = 1; }));
+            if (velocities) { velocities = null; }
+            break;
+        }
+      }
+
+      // ═══════════════════════════════════════════
+      // 共享渲染器
+      // ═══════════════════════════════════════════
+      const renderer = new THREE.WebGLRenderer({ canvas: canvas, alpha: true, antialias: true });
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      renderer.autoClear = false;  // 手动控制清屏，实现两层叠加
+
+      // ═══════════════════════════════════════════
+      // 场景 A：手部骨架 (主场景，原封不动保留)
+      // ═══════════════════════════════════════════
+      const scene = new THREE.Scene();
+      const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 1, 1000);
+      camera.position.z = 500;
+
+      let visibleHeight = 2 * camera.position.z * Math.tan((camera.fov / 2) * Math.PI / 180);
+      let visibleWidth = visibleHeight * camera.aspect;
+      let particleVisibleHeight, particleVisibleWidth;
+
+      // ── 视频帧采集设置 ──
+      const captureVideoTexture = new THREE.VideoTexture(video);
+      captureVideoTexture.minFilter = THREE.LinearFilter;
+      captureVideoTexture.magFilter = THREE.LinearFilter;
+      const captureScene = new THREE.Scene();
+      const captureCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+      let captureRenderTarget = null;
+      let capturePixelBuffer = null;
+      let captureWidth = 0;
+      let captureHeight = 0;
+
+      function initCaptureTarget() {
+        if (captureRenderTarget) captureRenderTarget.dispose();
+
+        const videoAspect = video.videoWidth / video.videoHeight;
+        const MAX_DIM = 256;
+
+        if (videoAspect >= 1) {
+          captureWidth = MAX_DIM;
+          captureHeight = Math.max(1, Math.round(MAX_DIM / videoAspect));
+        } else {
+          captureHeight = MAX_DIM;
+          captureWidth = Math.max(1, Math.round(MAX_DIM * videoAspect));
+        }
+
+        captureRenderTarget = new THREE.WebGLRenderTarget(captureWidth, captureHeight);
+        capturePixelBuffer = new Uint8Array(captureWidth * captureHeight * 4);
+
+        const planeAspect = captureWidth / captureHeight;
+
+        while (captureScene.children.length > 0) {
+          captureScene.remove(captureScene.children[0]);
+        }
+
+        captureScene.add(new THREE.Mesh(
+          new THREE.PlaneGeometry(2 * planeAspect, 2),
+          new THREE.MeshBasicMaterial({ map: captureVideoTexture })
+        ));
+
+        captureCamera.left = -planeAspect;
+        captureCamera.right = planeAspect;
+        captureCamera.top = 1;
+        captureCamera.bottom = -1;
+        captureCamera.updateProjectionMatrix();
+      }
+
+      // ── 手部骨骼连线定义 ──
+      const HAND_CONNECTIONS = [
+        [0, 1], [1, 2], [2, 3], [3, 4],
+        [0, 5], [5, 6], [6, 7], [7, 8],
+        [5, 9], [9, 10], [10, 11], [11, 12],
+        [9, 13], [13, 14], [14, 15], [15, 16],
+        [13, 17], [0, 17], [17, 18], [18, 19], [19, 20]
+      ];
+
+      const maxHands = 2;
+      const pointsPerHand = 21;
+      const handMeshes = [];
+      const sphereGeometry = new THREE.SphereGeometry(2.5, 16, 16);
+      const lineMaterial = new THREE.LineMaterial({
+        color: 0x1660ab,
+        linewidth: 2,
+        resolution: new THREE.Vector2(window.innerWidth, window.innerHeight),
+        transparent: true,
+        opacity: 0.8
+      });
+
+      for (let i = 0; i < maxHands; i++) {
+        const spheres = [];
+        for (let j = 0; j < pointsPerHand; j++) {
+          const mat = new THREE.MeshBasicMaterial({ color: 0xf9f2e0, transparent: true });
+          const mesh = new THREE.Mesh(sphereGeometry, mat);
+          mesh.visible = false;
+          scene.add(mesh);
+          spheres.push(mesh);
+        }
+
+        const lineGeo = new THREE.LineSegmentsGeometry();
+        const lines = new THREE.LineSegments2(lineGeo, lineMaterial);
+        lines.visible = false;
+        scene.add(lines);
+
+        handMeshes.push({ spheres, lines, lineGeo });
+      }
+
+      // ── object-fit:cover 裁剪补偿 ──
+      let coverCrop = { xMin: 0, xMax: 1, yMin: 0, yMax: 1 };
+
+      function updateCoverCrop() {
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
+        if (!vw || !vh) return;
+
+        const cw = window.innerWidth;
+        const ch = window.innerHeight;
+        const videoAspect = vw / vh;
+        const containerAspect = cw / ch;
+
+        if (containerAspect > videoAspect) {
+          const scale = cw / vw;
+          const renderedH = vh * scale;
+          const cropY = (renderedH - ch) / 2;
+          coverCrop.xMin = 0;
+          coverCrop.xMax = 1;
+          coverCrop.yMin = cropY / renderedH;
+          coverCrop.yMax = 1 - coverCrop.yMin;
+        } else {
+          const scale = ch / vh;
+          const renderedW = vw * scale;
+          const cropX = (renderedW - cw) / 2;
+          coverCrop.yMin = 0;
+          coverCrop.yMax = 1;
+          coverCrop.xMin = cropX / renderedW;
+          coverCrop.xMax = 1 - coverCrop.xMin;
+        }
+      }
+
+      function mapToVisibleX(nx) {
+        const range = coverCrop.xMax - coverCrop.xMin;
+        return ((nx - coverCrop.xMin) / range - 0.5) * visibleWidth;
+      }
+      function mapToVisibleY(ny) {
+        const range = coverCrop.yMax - coverCrop.yMin;
+        return -((ny - coverCrop.yMin) / range - 0.5) * visibleHeight;
+      }
+
+      // ── 更新手部骨架 3D 位置 ──
+      function update3DLandmarks(hands) {
+        handMeshes.forEach(h => {
+          h.spheres.forEach(s => s.visible = false);
+          h.lines.visible = false;
+        });
+
+        if (!hands || hands.length === 0) return;
+
+        updateCoverCrop();
+
+        hands.forEach((hand, handIndex) => {
+          if (handIndex >= maxHands) return;
+          const handObj = handMeshes[handIndex];
+          const linePositions = [];
+
+          hand.forEach((point, pointIndex) => {
+            if (pointIndex >= pointsPerHand) return;
+            const mesh = handObj.spheres[pointIndex];
+            mesh.visible = true;
+
+            const z_pos = -point.z * 400;
+            const distanceFactor = (camera.position.z - z_pos) / camera.position.z;
+
+            mesh.position.x = mapToVisibleX(point.x) * distanceFactor;
+            mesh.position.y = mapToVisibleY(point.y) * distanceFactor;
+            mesh.position.z = z_pos;
+          });
+
+          HAND_CONNECTIONS.forEach(pair => {
+            const p1 = hand[pair[0]];
+            const p2 = hand[pair[1]];
+            if (p1 && p2) {
+              const p1_z = -p1.z * 400;
+              const f1 = (camera.position.z - p1_z) / camera.position.z;
+
+              const p2_z = -p2.z * 400;
+              const f2 = (camera.position.z - p2_z) / camera.position.z;
+
+              linePositions.push(
+                mapToVisibleX(p1.x) * f1, mapToVisibleY(p1.y) * f1, p1_z,
+                mapToVisibleX(p2.x) * f2, mapToVisibleY(p2.y) * f2, p2_z
+              );
+            }
+          });
+
+          handObj.lineGeo.setPositions(linePositions);
+          handObj.lines.visible = true;
+        });
+      }
+
+      // ═══════════════════════════════════════════
+      // 场景 B：流光粒子系统 (完全复制 liziV2.html)
+      // ═══════════════════════════════════════════
+      const particleScene = new THREE.Scene();
+      const particleCamera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+      particleCamera.position.set(0, 0, 45);
+      particleVisibleHeight = 2 * particleCamera.position.z * Math.tan((particleCamera.fov / 2) * Math.PI / 180);
+      particleVisibleWidth = particleVisibleHeight * particleCamera.aspect;
+
+      const particleCount = 15000;
+      const PARTICLE_SPREAD_XY = 350;
+      const PARTICLE_SPREAD_Z = 300;
+      const PARTICLE_Z_OFFSET = -50;
+      const particleGeometry = new THREE.BufferGeometry();
+
+      const particlePositions = new Float32Array(particleCount * 3);
+      const particleColors = new Float32Array(particleCount * 3);
+
+      for (let i = 0; i < particleCount * 3; i += 3) {
+        particlePositions[i]     = (Math.random() - 0.5) * PARTICLE_SPREAD_XY;
+        particlePositions[i + 1] = (Math.random() - 0.5) * PARTICLE_SPREAD_XY;
+        particlePositions[i + 2] = (Math.random() - 0.5) * PARTICLE_SPREAD_Z + PARTICLE_Z_OFFSET;
+
+        particleColors[i]     = Math.random() * 0.8 + 0.2;
+        particleColors[i + 1] = Math.random() * 0.8 + 0.2;
+        particleColors[i + 2] = Math.random() * 0.8 + 0.2;
+      }
+
+      particleGeometry.setAttribute('position', new THREE.BufferAttribute(particlePositions, 3));
+      particleGeometry.setAttribute('color', new THREE.BufferAttribute(particleColors, 3));
+
+      // 柔光纹理 (与 liziV2.html 完全一致)
+      const spriteCanvas = document.createElement('canvas');
+      spriteCanvas.width = 64;
+      spriteCanvas.height = 64;
+      const spriteCtx = spriteCanvas.getContext('2d');
+      const gradient = spriteCtx.createRadialGradient(32, 32, 0, 32, 32, 32);
+      gradient.addColorStop(0,   'rgba(255, 255, 255, 1)');
+      gradient.addColorStop(0.25, 'rgba(255, 255, 255, 0.8)');
+      gradient.addColorStop(0.55, 'rgba(255, 255, 255, 0.2)');
+      gradient.addColorStop(1,   'rgba(0, 0, 0, 0)');
+      spriteCtx.fillStyle = gradient;
+      spriteCtx.fillRect(0, 0, 64, 64);
+      const spriteTexture = new THREE.CanvasTexture(spriteCanvas);
+
+      const particleMaterial = new THREE.PointsMaterial({
+        size: 1.6,
+        map: spriteTexture,
+        vertexColors: true,
+        transparent: true,
+        opacity: 0,               // 默认不可见
+        depthWrite: false,
+        blending: THREE.AdditiveBlending
+      });
+
+      const particleSystem = new THREE.Points(particleGeometry, particleMaterial);
+      particleScene.add(particleSystem);
+
+      // 爱心专用纹理与材质 (与 2hearclam.html 完全一致)
+      const heartSpriteCanvas = document.createElement('canvas');
+      heartSpriteCanvas.width = 64; heartSpriteCanvas.height = 64;
+      const hctx = heartSpriteCanvas.getContext('2d');
+      const hgrad = hctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+      hgrad.addColorStop(0,    'rgba(255, 255, 255, 1)');
+      hgrad.addColorStop(0.15, 'rgba(255, 70, 110, 0.9)');
+      hgrad.addColorStop(0.4,  'rgba(180, 0, 100, 0.35)');
+      hgrad.addColorStop(1,    'rgba(0, 0, 0, 0)');
+      hctx.fillStyle = hgrad; hctx.fillRect(0, 0, 64, 64);
+      const heartTexture = new THREE.CanvasTexture(heartSpriteCanvas);
+
+      const heartMaterial = new THREE.PointsMaterial({
+        size: 0.55,
+        map: heartTexture,
+        vertexColors: true,
+        transparent: true,
+        opacity: 0,               // 初始不可见
+        depthWrite: false,
+        blending: THREE.AdditiveBlending
+      });
+
+      const heartPoints = new THREE.Points(particleGeometry, heartMaterial);
+      particleScene.add(heartPoints);
+
+      // ═══════════════════════════════════════════
+      // 爱心目标位置 (2hearclam.html 算法)
+      // ═══════════════════════════════════════════
+      const heartBase = new Float32Array(particleCount * 3);
+      const heartTarget = new Float32Array(particleCount * 3);
+      (function generateHeart() {
+        for (let i = 0; i < particleCount; i++) {
+          const idx = i * 3;
+          const t = Math.random() * Math.PI * 2;
+          const x2d = 16 * Math.pow(Math.sin(t), 3);
+          const y2d = 13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t);
+          const r = Math.pow(Math.random(), 0.6);
+          const x = x2d * r;
+          const y = y2d * r;
+          const tf = Math.sqrt(1 - r * r);
+          const yn = (y2d + 17) / 29;
+          const zt = 0.1 + 0.9 * Math.sin(yn * Math.PI * 0.85);
+          const mz = 11 * tf * zt;
+          const z = (Math.random() - 0.5) * 2 * mz;
+          heartBase[idx] = x;
+          heartBase[idx + 1] = y;
+          heartBase[idx + 2] = z;
+        }
+      })();
+
+      // 爱心实际中心 (用于颜色流光参考点)
+      let heartCenterX = 0, heartCenterY = 0;
+
+      function updateHeartTargets() {
+        if (!handWrist) return;
+        updateCoverCrop();
+
+        const xA = mapToVisibleX(handWrist.x);
+        const yA = mapToVisibleY(handWrist.y);
+        const sx = particleVisibleWidth / visibleWidth;
+        const sy = particleVisibleHeight / visibleHeight;
+        const xOff = (handWrist.hand === 'Left') ? -3 : 3;
+        heartCenterX = xA * sx + xOff;
+        heartCenterY = yA * sy;
+
+        // 动态缩放：手靠近→爱心大，手远离→爱心小
+        const handSpanB = handWrist.span * visibleHeight * sy;
+        const dynamicSc = handSpanB * 1.2 / 29;
+
+        for (let i = 0; i < particleCount * 3; i += 3) {
+          heartTarget[i]     = heartBase[i] * dynamicSc + heartCenterX;
+          heartTarget[i + 1] = heartBase[i + 1] * dynamicSc + heartCenterY;
+          heartTarget[i + 2] = heartBase[i + 2] * dynamicSc;
+        }
+      }
+
+      // ═══════════════════════════════════════════
+      // 帧数据发送 (新增手动 clear 以配合 autoClear=false)
+      // ═══════════════════════════════════════════
+      function captureAndSendFrame() {
+        if (!captureRenderTarget) return;
+
+        renderer.setRenderTarget(captureRenderTarget);
+        renderer.clear();  // autoClear=false 后需手动清除 RenderTarget
+        renderer.render(captureScene, captureCamera);
+        renderer.readRenderTargetPixels(captureRenderTarget, 0, 0, captureWidth, captureHeight, capturePixelBuffer);
+
+        const header = new Uint8Array(8);
+        new DataView(header.buffer).setUint32(0, captureWidth, true);
+        new DataView(header.buffer).setUint32(4, captureHeight, true);
+        const message = new Uint8Array(8 + capturePixelBuffer.length);
+        message.set(header, 0);
+        message.set(capturePixelBuffer, 8);
+
+        ws.send(message.buffer);
+        renderer.setRenderTarget(null);
+        isSending = true;
+      }
+
+      // ═══════════════════════════════════════════
+      // 粒子更新函数 (按状态)
+      // ═══════════════════════════════════════════
+
+      function updateColorsRandomWalk() {
+        const col = particleGeometry.getAttribute('color').array;
+        for (let i = 0; i < particleCount * 3; i += 3) {
+          col[i]     += (Math.random() - 0.5) * 0.02;
+          col[i + 1] += (Math.random() - 0.5) * 0.02;
+          col[i + 2] += (Math.random() - 0.5) * 0.02;
+          col[i]     = Math.max(0.15, Math.min(1, col[i]));
+          col[i + 1] = Math.max(0.15, Math.min(1, col[i + 1]));
+          col[i + 2] = Math.max(0.15, Math.min(1, col[i + 2]));
+        }
+        particleGeometry.getAttribute('color').needsUpdate = true;
+      }
+
+      function updateParticlesBrownian(speed) {
+        const pos = particleGeometry.getAttribute('position').array;
+        for (let i = 0; i < particleCount * 3; i += 3) {
+          pos[i]     += (Math.random() - 0.5) * speed;
+          pos[i + 1] += (Math.random() - 0.5) * speed;
+          pos[i + 2] += (Math.random() - 0.5) * speed;
+        }
+        particleGeometry.getAttribute('position').needsUpdate = true;
+        updateColorsRandomWalk();
+        particleSystem.rotation.y += 0.0015;
+        particleSystem.rotation.x += 0.0008;
+        particleSystem.rotation.z += 0.0005;
+      }
+
+      function updateParticlesMorph(progress) {
+        const pos = particleGeometry.getAttribute('position').array;
+        const eased = progress * progress * (3 - 2 * progress);
+        for (let i = 0; i < particleCount * 3; i += 3) {
+          pos[i]     = morphStartPositions[i]     + (heartTarget[i]     - morphStartPositions[i])     * eased;
+          pos[i + 1] = morphStartPositions[i + 1] + (heartTarget[i + 1] - morphStartPositions[i + 1]) * eased;
+          pos[i + 2] = morphStartPositions[i + 2] + (heartTarget[i + 2] - morphStartPositions[i + 2]) * eased;
+        }
+        particleGeometry.getAttribute('position').needsUpdate = true;
+        updateColorsRandomWalk();
+        particleSystem.rotation.y += 0.0015 * (1 - eased);
+        particleSystem.rotation.x += 0.0008 * (1 - eased);
+        particleSystem.rotation.z += 0.0005 * (1 - eased);
+      }
+
+      function updateParticlesHeartStatic(time) {
+        const pos = particleGeometry.getAttribute('position').array;
+        const col = particleGeometry.getAttribute('color').array;
+        for (let i = 0; i < particleCount; i++) {
+          const idx = i * 3;
+          const bx = heartTarget[idx], by = heartTarget[idx + 1], bz = heartTarget[idx + 2];
+          const jitter = 0.02;
+          pos[idx]     = bx + (Math.random() - 0.5) * jitter;
+          pos[idx + 1] = by + (Math.random() - 0.5) * jitter;
+          pos[idx + 2] = bz + (Math.random() - 0.5) * jitter;
+
+          // 距离以爱心中心为参照 (而非场景原点)
+          const dx = bx - heartCenterX, dy = by - heartCenterY, dz = bz;
+          const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+          const cp = dist * 0.05 - time * 2.5;
+          col[idx]     = 0.95 + Math.sin(cp) * 0.05;
+          col[idx + 1] = 0.25 + Math.cos(cp) * 0.2;
+          col[idx + 2] = 0.55 + Math.sin(cp * 1.3) * 0.4;
+        }
+        particleGeometry.getAttribute('position').needsUpdate = true;
+        particleGeometry.getAttribute('color').needsUpdate = true;
+        particleSystem.rotation.set(0, 0, 0);  // 爱心不转
+      }
+
+      function updateParticlesHeartDynamic(time) {
+        const pos = particleGeometry.getAttribute('position').array;
+        const col = particleGeometry.getAttribute('color').array;
+
+        // 蓄力进度：纯心跳 2s 后开始 (heartTime 2.5→5.5), 持续 3s
+        const buildupProgress = Math.min(Math.max((time - 2.5) / 3.0, 0), 1.0);
+
+        // 爱心中心：手部位置 → 屏幕正中 (0,0)
+        const curCX = heartOriginalCX + (0 - heartOriginalCX) * buildupProgress;
+        const curCY = heartOriginalCY + (0 - heartOriginalCY) * buildupProgress;
+
+        // 蓄力膨胀 + 心率加速 (移植 2hearbaozhaV2)
+        const currentScaleMult = 1.0 + Math.pow(buildupProgress, 3) * 3.5;
+        const currentHeartRate = 4.2 + buildupProgress * 15.0;
+        const jitter = 0.02 + buildupProgress * 0.18;
+
+        // 双重有机心跳波形
+        let mainBeat = Math.sin(time * currentHeartRate) * 0.5 + 0.5;
+        mainBeat = Math.pow(mainBeat, 4.0);
+        let subBeat = Math.sin(time * currentHeartRate * 2 - Math.PI / 2) * 0.5 + 0.5;
+        subBeat = Math.pow(subBeat, 5.0) * 0.22;
+        const totalPulse = mainBeat + subBeat;
+
+        for (let i = 0; i < particleCount; i++) {
+          const idx = i * 3;
+          // 相对原始爱心中心的偏移
+          const bx = heartTarget[idx]     - heartCenterX;
+          const by = heartTarget[idx + 1] - heartCenterY;
+          const bz = heartTarget[idx + 2];
+          const dist3D = Math.sqrt(bx * bx + by * by + bz * bz);
+
+          const radialWave   = Math.sin(dist3D * 0.45 - time * 14.0);
+          const verticalWave = Math.cos(by * 0.25 + time * 7.0);
+          const laceRipple   = (radialWave * 0.6 + verticalWave * 0.4) * 0.045;
+
+          const hp = (by + 20) / 40;
+          const organicPump = totalPulse * (0.13 + hp * 0.07);
+          const finalScale = (1.0 + organicPump + laceRipple) * currentScaleMult;
+
+          // 以移动中的当前中心为参照
+          pos[idx]     = curCX + bx * finalScale + (Math.random() - 0.5) * jitter;
+          pos[idx + 1] = curCY + by * finalScale + (Math.random() - 0.5) * jitter;
+          pos[idx + 2] = bz * finalScale + (Math.random() - 0.5) * jitter;
+
+          const cp = dist3D * 0.05 - time * 2.5;
+          col[idx]     = 0.95 + Math.sin(cp) * 0.05;
+          col[idx + 1] = 0.25 + Math.cos(cp + radialWave) * 0.2;
+          col[idx + 2] = 0.55 + Math.sin(cp * 1.3 + verticalWave) * 0.4;
+        }
+        particleGeometry.getAttribute('position').needsUpdate = true;
+        particleGeometry.getAttribute('color').needsUpdate = true;
+
+        heartPoints.rotation.x = Math.sin(time * 0.15) * 0.12;
+        heartPoints.rotation.y = 0;
+        heartPoints.rotation.z = 0;
+      }
+
+      function stopCameraAndWS() {
+        if (currentStream) { currentStream.getTracks().forEach(t => t.stop()); currentStream = null; }
+        video.srcObject = null;
+        try { if (ws) ws.close(); } catch(e) {}
+        ws = null;
+        // 隐藏UI
+        btnToggle.querySelector('span').textContent = '▶';
+        btnToggle.lastChild.textContent = ' 启动';
+        overlay.classList.add('hidden');
+      }
+
+      function updateParticlesExplosion(time) {
+        const pos = particleGeometry.getAttribute('position').array;
+        const col = particleGeometry.getAttribute('color').array;
+
+        const explosionProgress = Math.min((time - explosionStartTime) / 1.0, 1.0);
+
+        for (let i = 0; i < particleCount; i++) {
+          const idx = i * 3;
+
+          // 速度衰减
+          velocities[idx]     *= 0.97;
+          velocities[idx + 1] *= 0.97;
+          velocities[idx + 2] *= 0.97;
+
+          // 风场扰动
+          const windForce = (1.0 - explosionProgress) * 3.0;
+          velocities[idx]     += (Math.random() - 0.5) * windForce;
+          velocities[idx + 1] += (Math.random() - 0.5) * windForce;
+
+          pos[idx]     += velocities[idx]     * 0.016;
+          pos[idx + 1] += velocities[idx + 1] * 0.016;
+          pos[idx + 2] += velocities[idx + 2] * 0.016;
+
+          // 颜色：火花 → 余烬
+          const brightness = 1.0 - explosionProgress;
+          if (Math.random() > 0.85) {
+            col[idx]     = brightness;
+            col[idx + 1] = (0.6 + Math.random() * 0.4) * brightness;
+            col[idx + 2] = (0.6 + Math.random() * 0.4) * brightness;
+          } else {
+            col[idx]     = 0.8 * brightness;
+            col[idx + 1] = 0.1 * brightness;
+            col[idx + 2] = 0.2 * brightness;
+          }
+        }
+        particleGeometry.getAttribute('position').needsUpdate = true;
+        particleGeometry.getAttribute('color').needsUpdate = true;
+
+        // 屏幕震动
+        const shakeDecay = Math.max(0, 1.0 - (time - explosionStartTime) * 1.5);
+        heartPoints.position.x = (Math.random() - 0.5) * 2.0 * shakeDecay;
+        heartPoints.position.y = (Math.random() - 0.5) * 2.0 * shakeDecay;
+
+        // 渐变消失
+        heartMaterial.opacity = 0.92 * (1.0 - explosionProgress);
+      }
+      // ═══════════════════════════════════════════
+      function evaluateStateTransitions() {
+        switch (currentState) {
+          case STATE.IDLE:
+            if (okGestureRising) { setState(STATE.APPEAR); }
+            break;
+
+          case STATE.APPEAR:
+            if (currentGesture === 'heart_half') { setState(STATE.HEART); }
+            else if (handPresent) { setState(STATE.FAST); }
+            break;
+
+          case STATE.FAST:
+            if (currentGesture === 'heart_half') { setState(STATE.HEART); }
+            else if (!handPresent) { setState(STATE.APPEAR); }
+            break;
+
+          case STATE.HEART:
+            if (heartExploding) break;  // 爆炸期间不允许退出
+            if (!handPresent) { setState(STATE.APPEAR); }
+            else if (currentGesture !== 'heart_half') { setState(STATE.FAST); }
+            break;
+        }
+        okGestureRising = false;
+      }
+
+      // ═══════════════════════════════════════════
+      // 主动画循环
+      // ═══════════════════════════════════════════
+      let lastSendTime = 0;
+      const SEND_INTERVAL = 16;
+      let prevFrameTime = 0;
+
+      function animate(timestamp) {
+        requestAnimationFrame(animate);
+
+        const dt = prevFrameTime ? Math.min((timestamp - prevFrameTime) / 1000, 0.1) : 0.016;
+        prevFrameTime = timestamp;
+
+        if (timestamp - lastSendTime > SEND_INTERVAL &&
+            ws && ws.readyState === WebSocket.OPEN &&
+            video.readyState >= 2 && !isSending) {
+          lastSendTime = timestamp;
+          captureAndSendFrame();
+        }
+
+        evaluateStateTransitions();
+
+        const lf = 0.05;
+
+        // 散开阶段 (离开HEART时优先处理)
+        if (isScattering) {
+          scatterProgress = Math.min(1.0, scatterProgress + SCATTER_SPEED);
+          const se = scatterProgress * scatterProgress * (3 - 2 * scatterProgress); // smoothstep
+          const pos = particleGeometry.getAttribute('position').array;
+          const col = particleGeometry.getAttribute('color').array;
+          for (let i = 0; i < particleCount * 3; i += 3) {
+            // 位置: 爱心 → liziV2 随机分布
+            pos[i]     = scatterStartPositions[i]     + (scatterTargetPositions[i]     - scatterStartPositions[i])     * se;
+            pos[i + 1] = scatterStartPositions[i + 1] + (scatterTargetPositions[i + 1] - scatterStartPositions[i + 1]) * se;
+            pos[i + 2] = scatterStartPositions[i + 2] + (scatterTargetPositions[i + 2] - scatterStartPositions[i + 2]) * se;
+            // 颜色: 爱心色 → 随机亮色
+            col[i]     += (scatterColorTargets[i]     - col[i])     * 0.1;
+            col[i + 1] += (scatterColorTargets[i + 1] - col[i + 1]) * 0.1;
+            col[i + 2] += (scatterColorTargets[i + 2] - col[i + 2]) * 0.1;
+          }
+          particleGeometry.getAttribute('position').needsUpdate = true;
+          particleGeometry.getAttribute('color').needsUpdate = true;
+          particleSystem.rotation.y += 0.0015 * (1 - se);
+          particleSystem.rotation.x += 0.0008 * (1 - se);
+          particleSystem.rotation.z += 0.0005 * (1 - se);
+
+          // 散开期间快速淡出爱心、淡入默认粒子
+          heartTargetOpacity = 0;
+          defaultTargetOpacity = 0.8;
+
+          if (scatterProgress >= 1.0) {
+            isScattering = false;
+          }
+        } else {
+          switch (currentState) {
+            case STATE.IDLE:
+              break;
+
+            case STATE.APPEAR:
+              currentSpeed += (PARTICLE_BASE_SPEED - currentSpeed) * lf;
+              updateParticlesBrownian(currentSpeed);
+              break;
+
+            case STATE.FAST:
+              currentSpeed += (PARTICLE_FAST_SPEED - currentSpeed) * lf;
+              updateParticlesBrownian(currentSpeed);
+              break;
+
+            case STATE.HEART:
+              if (morphProgress < 1.0) {
+                morphProgress = Math.min(1.0, morphProgress + MORPH_SPEED);
+                updateParticlesMorph(morphProgress);
+              } else {
+                heartTime += dt;
+                if (heartTime < 0.25) {
+                  // 静态爱心前半 (透明度保持100%)
+                  updateParticlesHeartStatic(heartTime);
+                } else if (heartTime < 0.5) {
+                  // 静态爱心后半 → 透明度渐变 100%→65%
+                  updateParticlesHeartStatic(heartTime);
+                  const fadeIn = (heartTime - 0.25) / 0.25;
+                  videoTargetOpacity = 1.0 + (0.65 - 1.0) * fadeIn;
+                } else if (heartTime < 2.5) {
+                  // 纯心跳 2 秒 (1.25→3.25s 绝对时间, 透明度 65%)
+                  if (heartTime - dt < 0.5) {
+                    heartOriginalCX = heartCenterX;
+                    heartOriginalCY = heartCenterY;
+                  }
+                  updateParticlesHeartDynamic(heartTime);
+                  videoTargetOpacity = 0.65;
+                  heartTimerEl.style.display = 'none';
+                } else if (heartTime < 5.5) {
+                  // 蓄力膨胀 3 秒 (3.25→6.25s 绝对时间, 透明度 65%→0%)
+                  updateParticlesHeartDynamic(heartTime);
+                  const buildupProgress = (heartTime - 2.5) / 3.0;
+                  videoTargetOpacity = 0.65 * (1 - buildupProgress);
+                  const remaining = 5.5 - heartTime;
+                  heartTimerEl.style.display = 'block';
+                  // 指数缓动：UI 上移到画面 1/6 处 + 放大 (持续 3s)
+                  const animP = Math.min(1, (heartTime - 2.5) / 3.0);
+                  const expEase = Math.pow(animP, 3);
+                  const newTop = 24 + (window.innerHeight / 6 - 24) * expEase;
+                  const newScale = 1.0 + 0.6 * expEase;
+                  heartTimerEl.style.top = newTop + 'px';
+                  heartTimerEl.style.transform = 'translateX(-50%) scale(' + newScale + ')';
+                  heartTimerEl.style.opacity = 1 - expEase;
+                  // 手部骨架逐渐消失 (指数曲线: 先快后慢)
+                  const skelExp = 1 - Math.exp(-animP * 4);
+                  const skelOpacity = 0.8 * (1 - skelExp);
+                  lineMaterial.opacity = skelOpacity;
+                  handMeshes.forEach(h => h.spheres.forEach(s => { s.material.opacity = skelOpacity; }));
+                  timerBar.style.width = ((3.0 - remaining) / 3.0 * 100) + '%';
+                  timerCountdown.textContent = Math.max(0, remaining).toFixed(1) + 's';
+                } else {
+                  // 爆炸阶段 (≥6.25s 绝对时间)
+                  if (!heartExploding) {
+                    heartExploding = true;
+                    explosionStartTime = heartTime;
+                    // 初始化爆炸速度
+                    if (!velocities) velocities = new Float32Array(particleCount * 3);
+                    const posArr = particleGeometry.getAttribute('position').array;
+                    for (let i = 0; i < particleCount; i++) {
+                      const idx = i * 3;
+                      const cx = posArr[idx], cy = posArr[idx + 1], cz = posArr[idx + 2];
+                      const len = Math.sqrt(cx * cx + cy * cy + cz * cz) + 0.1;
+                      const dirX = cx / len, dirY = cy / len, dirZ = cz / len;
+                      const explodeForce = 25 + Math.random() * 45;
+                      const rushZForce = 60 + Math.random() * 120;
+                      velocities[idx]     = dirX * explodeForce + (Math.random() - 0.5) * 50;
+                      velocities[idx + 1] = dirY * explodeForce + (Math.random() - 0.5) * 50;
+                      velocities[idx + 2] = dirZ * explodeForce + rushZForce;
+                    }
+                    stopCameraAndWS();
+                  }
+                  videoTargetOpacity = 0;
+                  heartTimerEl.style.display = 'none';
+                  updateParticlesExplosion(heartTime);
+                }
+              }
+              const heartFade = Math.min(1.0, morphProgress * 2.0);
+              heartTargetOpacity = heartExploding ? 0 : (0.92 * heartFade);
+              defaultTargetOpacity = heartExploding ? 0 : (0.8 * (1 - heartFade));
+              break;
+          }
+        }
+
+        // 最终场景过渡
+        if (heartExploding && heartTime - explosionStartTime >= 1.0 && !finalActive) {
+          finalActive = true;
+          initFinalScene();
+          canvas.style.transition = 'none';       // 禁用过渡动画
+          canvas.classList.remove('mirrored');    // 直接翻转
+          void canvas.offsetHeight;                // 强制回流
+          canvas.style.transition = '';            // 恢复
+        }
+        particleMaterial.opacity += (defaultTargetOpacity - particleMaterial.opacity) * lf;
+        if (!finalActive && !heartExploding) {
+          heartMaterial.opacity += (heartTargetOpacity - heartMaterial.opacity) * lf;
+        }
+        video.style.opacity = videoTargetOpacity;
+
+        renderer.clear();
+        if (finalActive) {
+          updateFinalScene(dt);
+          renderer.setClearColor(0x050103);
+          renderer.clear();
+          renderer.render(finalScene, finalCamera);
+        } else {
+          renderer.render(particleScene, particleCamera);
+          renderer.clear(false, true, false);
+          renderer.render(scene, camera);
+        }
+      }
+      requestAnimationFrame(animate);
+
+      // ═══════════════════════════════════════════
+      // 最终场景 (移植 loveV3.html)
+      // ═══════════════════════════════════════════
+      const loveQuotes = [
+        "今天吃什么了呀？", "我好想你呀！", "能不能陪陪我？", "一起出去玩呀！",
+        "你今天有点怪，怪可爱的", "晓看天色暮看云，行也思君，坐也思君",
+        "今天也是超级爱你的一天！", "听歌会想到你，看电影也会想到你",
+        "我想变成一阵风，偷偷亲你一下", "你是我藏在心底的甜","宝宝，我好饿啊！",
+        "想吃你做的饭了！","好想吃你做的菜啊！","好想吃你做的饭啊！"
+      ];
+
+      function createTextTexture(text) {
+        const canvas = document.createElement('canvas');
+        canvas.width = 1536; canvas.height = 256;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+        ctx.shadowColor = 'rgba(255, 105, 180, 0.6)';
+        ctx.shadowBlur = 30; ctx.shadowOffsetY = 10;
+        ctx.beginPath();
+        ctx.roundRect(100, 40, 1336, 176, 50);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+        ctx.font = 'bold 70px "Microsoft YaHei", sans-serif';
+        ctx.fillStyle = '#d90429';
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText('❤️ ' + text, 768, 128);
+        const texture = new THREE.CanvasTexture(canvas);
+        texture.minFilter = THREE.LinearMipmapLinearFilter;
+        return texture;
+      }
+
+      function spawnFinalPopup() {
+        const text = loveQuotes[Math.floor(Math.random() * loveQuotes.length)];
+        const texture = createTextTexture(text);
+        const material = new THREE.SpriteMaterial({ map: texture, transparent: true, opacity: 0 });
+        const sprite = new THREE.Sprite(material);
+        const scaleBase = Math.random() * 80 + 120;
+        sprite.scale.set(scaleBase * 6, scaleBase, 1);
+        sprite.position.set(
+          (Math.random() - 0.5) * 3000, (Math.random() - 0.5) * 2000, -1500
+        );
+        sprite.userData = {
+          speedZ: Math.random() * 4 + 3,
+          driftX: (Math.random() - 0.5) * 2,
+          driftY: (Math.random() - 0.5) * 2
+        };
+        finalScene.add(sprite);
+        finalPopups.push(sprite);
+      }
+
+      let sharedFinalHeartGeometry = null;
+
+      function spawnFinalHeart() {
+        if (!sharedFinalHeartGeometry) {
+          const heartShape = new THREE.Shape();
+          heartShape.moveTo(0, 5);
+          heartShape.bezierCurveTo(0, 5, -2, 0, -10, 0);
+          heartShape.bezierCurveTo(-22, 0, -22, 14, -22, 14);
+          heartShape.bezierCurveTo(-22, 22, -14, 31, 0, 38);
+          heartShape.bezierCurveTo(14, 31, 22, 22, 22, 14);
+          heartShape.bezierCurveTo(22, 14, 22, 0, 10, 0);
+          heartShape.bezierCurveTo(2, 0, 0, 5, 0, 5);
+          const extrudeSettings = { depth: 4, bevelEnabled: true, bevelSegments: 3, steps: 2, bevelSize: 2, bevelThickness: 2 };
+          sharedFinalHeartGeometry = new THREE.ExtrudeGeometry(heartShape, extrudeSettings);
+          sharedFinalHeartGeometry.computeBoundingBox();
+          const offX = -0.5 * (sharedFinalHeartGeometry.boundingBox.max.x - sharedFinalHeartGeometry.boundingBox.min.x);
+          const offY = -0.5 * (sharedFinalHeartGeometry.boundingBox.max.y - sharedFinalHeartGeometry.boundingBox.min.y);
+          sharedFinalHeartGeometry.translate(offX, offY, 0);
+          sharedFinalHeartGeometry.rotateX(Math.PI);
+        }
+
+        const mat = new THREE.MeshPhysicalMaterial({
+          color: 0xff0040, metalness: 0.2, roughness: 0.1,
+          clearcoat: 1.0, transparent: true, opacity: 0
+        });
+        const mesh = new THREE.Mesh(sharedFinalHeartGeometry, mat);
+        const scale = Math.random() * 2 + 1;
+        mesh.scale.set(scale, scale, scale);
+        mesh.position.set(
+          (Math.random() - 0.5) * 4000, (Math.random() - 0.5) * 3000, -2000 - Math.random() * 1000
+        );
+        mesh.userData = {
+          speedZ: Math.random() * 10 + 8,
+          rotX: (Math.random() - 0.5) * 0.05,
+          rotY: (Math.random() - 0.5) * 0.05,
+          rotZ: (Math.random() - 0.5) * 0.02
+        };
+        finalScene.add(mesh);
+        finalHearts.push(mesh);
+      }
+
+      function initFinalScene() {
+        finalScene = new THREE.Scene();
+        finalScene.fog = new THREE.FogExp2(0x050103, 0.0008);
+        finalCamera = new THREE.PerspectiveCamera(90, window.innerWidth / window.innerHeight, 1, 2000);
+        finalCamera.position.z = 800;
+
+        finalScene.add(new THREE.AmbientLight(0xffffff, 0.6));
+        const pl1 = new THREE.PointLight(0xff0040, 2, 2000);
+        pl1.position.set(200, 200, 500);
+        finalScene.add(pl1);
+        const pl2 = new THREE.PointLight(0xff77a9, 1.5, 2000);
+        pl2.position.set(-200, -200, 800);
+        finalScene.add(pl2);
+
+        for (let i = 0; i < 30; i++) {
+          spawnFinalPopup();
+          finalPopups[i].position.z = (Math.random() * 2500) - 1500;
+        }
+        for (let j = 0; j < 150; j++) {
+          spawnFinalHeart();
+          finalHearts[j].position.z = (Math.random() * 3000) - 2000;
+        }
+      }
+
+      function updateFinalScene(dt) {
+        finalCamera.position.z = 800 + Math.sin(Date.now() * 0.001) * 30;
+
+        finalPopups.forEach(sprite => {
+          sprite.position.z += sprite.userData.speedZ;
+          sprite.position.x += sprite.userData.driftX;
+          sprite.position.y += sprite.userData.driftY;
+          if (sprite.position.z < -500) {
+            sprite.material.opacity = (sprite.position.z + 1500) / 1000;
+          } else if (sprite.position.z > 600) {
+            sprite.material.opacity = 1 - ((sprite.position.z - 600) / 300);
+          } else {
+            sprite.material.opacity = 1;
+          }
+          if (sprite.position.z > 1000) {
+            sprite.position.set(
+              (Math.random() - 0.5) * 3000, (Math.random() - 0.5) * 2000, -1500 - Math.random() * 500
+            );
+            sprite.material.opacity = 0;
+            const newText = loveQuotes[Math.floor(Math.random() * loveQuotes.length)];
+            sprite.material.map.dispose();
+            sprite.material.map = createTextTexture(newText);
+          }
+        });
+
+        finalHearts.forEach(heart => {
+          heart.position.z += heart.userData.speedZ;
+          heart.rotation.x += heart.userData.rotX;
+          heart.rotation.y += heart.userData.rotY;
+          heart.rotation.z += heart.userData.rotZ;
+          if (heart.position.z < -1000) {
+            heart.material.opacity = (heart.position.z + 2000) / 1000;
+          } else if (heart.position.z > 600) {
+            heart.material.opacity = 1 - ((heart.position.z - 600) / 300);
+          } else {
+            heart.material.opacity = 1;
+          }
+          if (heart.position.z > 1000) {
+            heart.position.set(
+              (Math.random() - 0.5) * 4000, (Math.random() - 0.5) * 3000, -2000 - Math.random() * 1000
+            );
+            heart.material.opacity = 0;
+          }
+        });
+      }
+
+      // ═══════════════════════════════════════════
+      // 窗口尺寸响应
+      // ═══════════════════════════════════════════
+      window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        visibleHeight = 2 * camera.position.z * Math.tan((camera.fov / 2) * Math.PI / 180);
+        visibleWidth = visibleHeight * camera.aspect;
+
+        particleCamera.aspect = window.innerWidth / window.innerHeight;
+        particleCamera.updateProjectionMatrix();
+        particleVisibleHeight = 2 * particleCamera.position.z * Math.tan((particleCamera.fov / 2) * Math.PI / 180);
+        particleVisibleWidth = particleVisibleHeight * particleCamera.aspect;
+
+        if (finalCamera) {
+          finalCamera.aspect = window.innerWidth / window.innerHeight;
+          finalCamera.updateProjectionMatrix();
+        }
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        updateCoverCrop();
+        lineMaterial.resolution.set(window.innerWidth, window.innerHeight);
+      });
+
+      // ═══════════════════════════════════════════
+      // 摄像头控制逻辑 (原封不动)
+      // ═══════════════════════════════════════════
+      function showOverlay(html, showSpinner = true, icon = '') {
+        spinner.style.display = showSpinner ? 'block' : 'none';
+        statusIcon.style.display = icon ? 'block' : 'none';
+        statusIcon.textContent = icon;
+        messageEl.innerHTML = html;
+        overlay.classList.remove('hidden');
+      }
+      function hideOverlay() { overlay.classList.add('hidden'); }
+
+      async function refreshDevices() {
+        try {
+          const all = await navigator.mediaDevices.enumerateDevices();
+          videoDevices = all.filter(d => d.kind === 'videoinput').map(d => ({ deviceId: d.deviceId, label: d.label || '摄像头' }));
+          if (videoDevices.length >= 2) btnCamera.disabled = false;
+        } catch { videoDevices = []; }
+      }
+
+      async function startCamera(constraints) {
+        if (currentStream) currentStream.getTracks().forEach(t => t.stop());
+        try {
+          currentStream = await navigator.mediaDevices.getUserMedia(constraints);
+          const track = currentStream.getVideoTracks()[0];
+          if (track) activeDeviceId = track.getSettings().deviceId;
+          video.srcObject = currentStream;
+
+          if (video.videoWidth > 0) {
+            initCaptureTarget();
+          } else {
+            video.addEventListener('loadedmetadata', function onMeta() {
+              video.removeEventListener('loadedmetadata', onMeta);
+              initCaptureTarget();
+            });
+          }
+
+          hideOverlay();
+          btnToggle.querySelector('span').textContent = '⏹';
+          btnToggle.lastChild.textContent = ' 停止';
+          await refreshDevices();
+          return true;
+        } catch (err) {
+          showOverlay(`无法访问摄像头：${err.message}`, false, '❌');
+          return false;
+        }
+      }
+
+      function toggleCamera() {
+        if (currentStream) {
+          currentStream.getTracks().forEach(t => t.stop());
+          currentStream = null;
+          video.srcObject = null;
+          activeDeviceId = null;
+          btnToggle.querySelector('span').textContent = '▶';
+          btnToggle.lastChild.textContent = ' 启动';
+          showOverlay('摄像头已关闭', false, '⏹');
+        } else {
+          hideOverlay();
+          startCamera({ video: { facingMode: 'user', width: { ideal: 1280 } }, audio: false });
+        }
+      }
+
+      function toggleMirror() {
+        isMirrored = !isMirrored;
+        video.classList.toggle('mirrored', isMirrored);
+        canvas.classList.toggle('mirrored', isMirrored);
+      }
+
+      btnMirror.addEventListener('click', toggleMirror);
+      btnToggle.addEventListener('click', toggleCamera);
+      btnCamera.addEventListener('click', () => {
+        const idx = videoDevices.findIndex(d => d.deviceId === activeDeviceId);
+        const next = videoDevices[(idx + 1) % videoDevices.length];
+        if(next) startCamera({ video: { deviceId: { exact: next.deviceId } } });
+      });
+
+      (async function init() {
+        showOverlay('正在启动摄像头…', true, '');
+        await startCamera({ video: { facingMode: 'user', width: { ideal: 1280 } }, audio: false });
+      })();
+    })();
+  </script>
+</body>
+</html>
